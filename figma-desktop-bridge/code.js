@@ -8307,7 +8307,7 @@ function fsDropSpacer(n) {
   n.remove();
   return true;
 }
-// Section backgrounds by level (0 = master, 1 = website, 2 = layers / screenshots / design system):
+// Section backgrounds by level (0 = master, 1 = website, 2 = one page (layers + screenshot) / design system):
 // each level is one step lighter than the one around it, on dark and on light canvases.
 function fsTint(sec, level, page) {
   var bg = (page.backgrounds || [])[0], k = bg && bg.type === 'SOLID' ? bg.color : { r: 0.12, g: 0.12, b: 0.12 };
@@ -8316,10 +8316,16 @@ function fsTint(sec, level, page) {
   sec.fills = [{ type: 'SOLID', color: { r: v, g: v, b: v } }];
 }
 // Lay a Section's children out in one top-aligned row (left to right) and size the Section around them.
-function fsRow(sec, pad, top, gap) {
-  var x = pad, h = 0;
-  sec.children.forEach(function (n) { n.x = x; n.y = top; x += n.width + gap; h = Math.max(h, n.height); });
-  sec.resizeWithoutConstraints(Math.max(400, x - gap + pad), Math.max(300, top + h + pad));
+// maxW (optional): when the next item would make the Section wider than maxW, it and the items after it
+// start a new row underneath (an item wider than maxW on its own gets a row to itself).
+var FS_MAX_W = 120000;
+function fsRow(sec, pad, top, gap, maxW) {
+  var x = pad, y = top, h = 0, w = 0;
+  sec.children.forEach(function (n) {
+    if (maxW && x > pad && x + n.width + pad > maxW) { y += h + gap; x = pad; h = 0; }
+    n.x = x; n.y = y; x += n.width + gap; h = Math.max(h, n.height); w = Math.max(w, x - gap + pad);
+  });
+  sec.resizeWithoutConstraints(Math.max(400, w), Math.max(300, y + h + pad));
 }
 // Move the pasted top-level frame(s) into the Section and size the Section around them.
 function fsFit(sec, name, removeIfEmpty) {
@@ -8364,27 +8370,65 @@ function fsDistribute(container, session) {
   });
   if (!container.removed && !container.children.length) container.remove();
 }
+// A page's key: "relume.ai/export" from "relume.ai/export — Figma page", "… (Figma layer)" or "… (Screenshot)".
+function fsKey(name) { return String(name || '').replace(/ — Figma page( \d+)?$/, '').replace(/ \((Figma layer|Screenshot)\)( \d+)?$/, ''); }
+// Each page in its own Section named after the page: "<page> (Figma layer)" | "<page> (Screenshot)", side by side.
+function fsPairPages(site, page) {
+  var out = [], byKey = {}, design = [];
+  var pairFor = function (key) {
+    if (byKey[key]) return byKey[key];
+    var sec = figma.createSection(); page.appendChild(sec); sec.name = key; sec.setPluginData('fgPair', '1');
+    byKey[key] = { sec: sec, layers: [], shots: [] }; out.push(byKey[key]); return byKey[key];
+  };
+  site.parts.forEach(function (n) {
+    if (n.removed) return;
+    if (n.getPluginData('fgPair') === '1') { byKey[n.name] = { sec: n, layers: [], shots: [], ready: true }; out.push(byKey[n.name]); return; }
+    if (/ — Design system$/.test(n.name)) { design.push(n); return; }
+    var pr = pairFor(fsKey(n.name)), stack = n.type === 'SECTION' ? n.children[0] : n;
+    if (stack) pr.shots.push(stack);
+    if (n.type === 'SECTION' && n !== stack) pr.emptyShot = n;
+  });
+  var last = null;
+  (site.layers && !site.layers.removed ? site.layers.children.slice() : []).forEach(function (f) {
+    var real = / — Figma page( \d+)?$/.test(f.name), key = fsKey(f.name);
+    var pr = real || !last ? pairFor(key) : last; // extra frames Figma makes go with the page before them
+    pr.layers.push(f); last = pr;
+  });
+  out.forEach(function (pr) {
+    if (!pr.ready) {
+      pr.layers.forEach(function (f, i) { f.name = pr.sec.name + ' (Figma layer)' + (i ? ' ' + (i + 1) : ''); pr.sec.appendChild(f); });
+      pr.shots.forEach(function (f, i) { f.name = pr.sec.name + ' (Screenshot)' + (i ? ' ' + (i + 1) : ''); pr.sec.appendChild(f); });
+      if (pr.emptyShot && !pr.emptyShot.removed && !pr.emptyShot.children.length) pr.emptyShot.remove();
+      fsRow(pr.sec, 80, 100, 120);
+    }
+    fsTint(pr.sec, 2, page);
+  });
+  if (site.layers && !site.layers.removed && !site.layers.children.length) site.layers.remove();
+  site.layers = null;
+  site.parts = out.map(function (pr) { return pr.sec; }).concat(design);
+  return site.parts;
+}
 // Build (or refresh) the website Sections and the master Section. Safe to call again.
 function fsArrange(session) {
   var live = [];
   session.sites.forEach(function (site) {
-    var parts = (site.layers && !site.layers.removed ? [site.layers] : []).concat(site.parts.filter(function (n) { return !n.removed; }));
+    var parts = fsPairPages(site, session.page);
     if (!parts.length) return;
     if (!site.sec || site.sec.removed) { site.sec = figma.createSection(); session.page.appendChild(site.sec); site.sec.name = site.host; }
-    parts.forEach(function (n) { site.sec.appendChild(n); if (n.type === 'SECTION') fsTint(n, 2, session.page); }); // order: layers | screenshots | design system
+    parts.forEach(function (n) { site.sec.appendChild(n); if (n.type === 'SECTION') fsTint(n, 2, session.page); }); // order: one Section per page | design system
     fsTint(site.sec, 1, session.page);
-    fsRow(site.sec, 120, 160, 200);
+    fsRow(site.sec, 120, 160, 200, FS_MAX_W - 2 * 200); // fits inside a master Section of FS_MAX_W
     live.push(site.sec);
   });
   if (!live.length) return null;
   var root = live[0];
   if (live.length > 1) {
     if (!session.master || session.master.removed) { session.master = figma.createSection(); session.page.appendChild(session.master); }
-    session.master.name = session.name + ' (' + live.length + ' websites)';
+    session.master.name = live.map(function (n) { return n.name; }).join(' + ');
     root = session.master;
     live.forEach(function (n) { root.appendChild(n); });
     fsTint(root, 0, session.page);
-    fsRow(root, 200, 260, 300);
+    fsRow(root, 200, 260, 300, FS_MAX_W); // wider than 120,000 px -> the rest goes to a second row
   }
   root.x = session.x; root.y = session.y;
   return root;

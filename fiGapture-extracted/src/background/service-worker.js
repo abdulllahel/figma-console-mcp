@@ -409,17 +409,26 @@ async function fiGaptureFillPosters(ex) {
 function libKey(url) {
   try { const u = new URL(url); return u.origin.toLowerCase() + (u.pathname.replace(/\/+$/, "") || "") + u.search; } catch (e) { return String(url || ""); }
 }
-async function libDeleteOthers(key, keepId) {
+// Re-capturing a URL replaces the older capture: the one STARTED last wins, whichever finishes last.
+// Deletes the older captures of `key`; returns false (and deletes `keepId` itself) when a newer one exists.
+async function libDeleteOthers(key, keepId, createdAt) {
   const db = await libDb();
+  let newest = true;
   try {
     await new Promise((res, rej) => {
       const tx = db.transaction("captures", "readwrite");
       const st = tx.objectStore("captures");
-      const q = st.index("key").getAllKeys(key);
-      q.onsuccess = () => { (q.result || []).forEach((id) => { if (id !== keepId) st.delete(id); }); };
+      const q = st.index("key").openCursor(IDBKeyRange.only(key));
+      const later = [];
+      q.onsuccess = () => {
+        const c = q.result;
+        if (c) { const r = c.value; if (r.id !== keepId) { if ((r.createdAt || 0) > (createdAt || 0)) newest = false; else later.push(r.id); } c.continue(); return; }
+        if (!newest) st.delete(keepId); else later.forEach((id) => st.delete(id));
+      };
       tx.oncomplete = res; tx.onerror = () => rej(tx.error);
     });
   } finally { db.close(); }
+  return newest;
 }
 async function archiveSliceAndStore({ chunks, width, height, dpr }) {
   const sh = ARCHIVE_SLICE_HEIGHT;
@@ -465,12 +474,38 @@ async function archiveSliceAndStore({ chunks, width, height, dpr }) {
   return out;
 }
 
+// ---- on-screen screenshots: sticky elements held in place (keeping their stacking), fixed bars only at the top ----
+const SHOT_ONSCREEN_SETUP = `(()=>{const vw=innerWidth,vh=innerHeight,st=[],fx=[];for(const e of document.querySelectorAll("body *")){const p=getComputedStyle(e).position;if(p==="sticky"){st.push([e,e.style.getPropertyValue("position"),e.style.getPropertyPriority("position"),e.style.getPropertyValue("isolation"),e.style.getPropertyPriority("isolation")]);e.style.setProperty("position","relative","important");e.style.setProperty("isolation","isolate","important")}else if(p==="fixed"){const r=e.getBoundingClientRect();if(r.width>=.9*vw&&r.height>=.9*vh)continue;fx.push([e,e.style.getPropertyValue("visibility"),e.style.getPropertyPriority("visibility")])}}window.__fgOnScreen={st,fx,x:scrollX,y:scrollY,hidden:false};return{vh,vw}})()`;
+const SHOT_ONSCREEN_RESTORE = `(()=>{const o=window.__fgOnScreen;if(!o)return;for(const[e,v,p,iv,ip]of o.st){e.style.removeProperty("position");if(v)e.style.setProperty("position",v,p);e.style.removeProperty("isolation");if(iv)e.style.setProperty("isolation",iv,ip)}for(const[e,v,p]of o.fx){e.style.removeProperty("visibility");if(v)e.style.setProperty("visibility",v,p)}scrollTo(o.x,o.y);delete window.__fgOnScreen})()`;
+// Scroll so page y is at the top (as far as the page allows), hide fixed bars below the first screen; resolves to scrollY.
+function shotScrollTo(y) {
+  return `new Promise(r=>{const o=window.__fgOnScreen,hide=${y}>0;if(o&&o.hidden!==hide){for(const[e,v,p]of o.fx){if(hide)e.style.setProperty("visibility","hidden","important");else{e.style.removeProperty("visibility");if(v)e.style.setProperty("visibility",v,p)}}o.hidden=hide}scrollTo(0,${y});let d=false;const f=()=>{if(!d){d=true;r(scrollY)}};setTimeout(f,1500);requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(f,350)))})`;
+}
+// One slice (page y..y+h) made of screen-sized pieces, each taken while it is on screen.
+async function shotOnScreen(send, evalJs, os, y, h, width) {
+  let canvas = null, ctx = null, k = 1;
+  for (let cy = y; cy < y + h; ) {
+    const ch = Math.min(os.vh, y + h - cy);
+    const at = ((await send("Runtime.evaluate", { expression: shotScrollTo(cy), awaitPromise: true, returnByValue: true })).result || {}).value;
+    // Shot with the page coordinates; if the page could not scroll there it is the usual off-screen shot.
+    void at;
+    const r = await shotCall(send, { format: "png", fromSurface: true, captureBeyondViewport: true, clip: { x: 0, y: cy, width, height: ch, scale: 1 } });
+    const bm = await createImageBitmap(await (await fetch("data:image/png;base64," + r.data)).blob());
+    if (!canvas) { k = bm.width / width; canvas = new OffscreenCanvas(bm.width, Math.max(1, Math.round(h * k))); ctx = canvas.getContext("2d"); }
+    ctx.drawImage(bm, 0, Math.round((cy - y) * k));
+    bm.close && bm.close();
+    cy += ch;
+  }
+  const blob = await canvas.convertToBlob({ type: "image/png" });
+  return { blob, width: canvas.width, height: canvas.height };
+}
 // ---- screenshots via the debugger protocol: no scrolling, no page changes, can run during the Figma capture ----
 const pendingShots = new Map();
 function shotsEntry(tab) {
   let e = pendingShots.get(tab.id);
   if (e) return e;
-  e = { tabId: tab.id, attach: null, shots: null, detached: false, timer: null };
+  e = { tabId: tab.id, attach: null, shots: null, detached: false, timer: null, domDone: null, markDone: null };
+  e.domDone = new Promise((res) => { e.markDone = res; }); // the Figma layer capture is finished (see archiveFullPage)
   e.attach = chrome.debugger.attach({ tabId: tab.id }, "1.3").then(() => true, (err) => { console.warn("[fiGapture] debugger attach failed", err); return false; });
   e.timer = setTimeout(() => shotsAbort(tab.id), 180000);
   pendingShots.set(tab.id, e);
@@ -533,6 +568,16 @@ async function cdpSlices(tabId) {
     // window one slice tall and scroll to each slice, so every part is on screen when taken.
     const embedMode = ((await evalJs('document.documentElement.hasAttribute("data-figapture-embed")')).result || {}).value === true;
     let restoreScroll = null;
+    // Parts of the page outside the window are drawn incompletely by Chrome (a clipped, scaled picture showed
+    // as an empty box over its neighbours). So each part is shot while it is on screen: scroll, wait, shoot.
+    let onScreen = null;
+    if (!embedMode) {
+      // Scrolling must not happen while the page's layers are still being read.
+      const ent = pendingShots.get(tabId);
+      if (ent && ent.domDone) await Promise.race([ent.domDone, new Promise((r) => setTimeout(r, 120000))]);
+      onScreen = ((await evalJs(SHOT_ONSCREEN_SETUP)).result || {}).value || null;
+    }
+    if (onScreen && !(onScreen.vh > 200)) { await evalJs(SHOT_ONSCREEN_RESTORE).catch(() => {}); onScreen = null; }
     if (embedMode) {
       const vw = ((await evalJs("({w:window.innerWidth,x:scrollX,y:scrollY})")).result || {}).value || {};
       restoreScroll = vw;
@@ -546,6 +591,7 @@ async function cdpSlices(tabId) {
         await send("Runtime.evaluate", { expression: `new Promise(r=>{scrollTo(0,${y});requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(r,450)))})`, awaitPromise: true, returnByValue: true });
       }
       // scale 1: the browser already renders at the screen's pixel density, so this is full resolution without any visible zoom.
+      if (onScreen) { slices.push(await shotOnScreen(send, evalJs, onScreen, y, h, width)); continue; }
       const r = await shotCall(send, { format: "png", fromSurface: true, captureBeyondViewport: !embedMode, clip: { x: 0, y, width, height: h, scale: 1 } });
       const blob = await (await fetch("data:image/png;base64," + r.data)).blob();
       const bm = await createImageBitmap(blob);
@@ -553,6 +599,7 @@ async function cdpSlices(tabId) {
       bm.close && bm.close();
     }
     } finally {
+      if (onScreen) await evalJs(SHOT_ONSCREEN_RESTORE).catch(() => {});
       if (embedMode) {
         await send("Emulation.clearDeviceMetricsOverride").catch(() => {});
       await batchViewport(tabId); // a batch tab keeps its window size
@@ -661,6 +708,8 @@ async function archiveFullPage(tab, figmaJson) {
     const designP = embedFrameTarget(tabId).then((target) => chrome.scripting.executeScript({ target, world: "ISOLATED", func: fiGaptureDesignScrape, args: [TOOLBAR_HOST_ID] })).then((r) => (r && r[0] && r[0].result) || null).catch(() => null);
     // Gradients / video first frames / canvas pictures with their page boxes (read-only, same frame as the scrape above).
     const extrasP = embedFrameTarget(tabId).then((target) => chrome.scripting.executeScript({ target, world: "ISOLATED", func: fiGaptureExtrasScrape })).then((r) => (r && r[0] && r[0].result) || null).catch((e) => { console.warn("[fiGapture] extras scrape failed", e); return null; });
+    // Layers, design system and gradient/video/canvas boxes are read: only now may the screenshots scroll the page.
+    Promise.allSettled([designP, extrasP]).then(() => { const ent = pendingShots.get(tabId); if (ent && ent.markDone) ent.markDone(); });
     const savedP = libPut(rec); // the Figma data is safe from this point on
     let shots = null;
     try { shots = await shotsP; } catch (e) { console.warn("[fiGapture] fast screenshots failed, using scroll method", e); }
@@ -685,7 +734,11 @@ async function archiveFullPage(tab, figmaJson) {
     notifyArchiveDone(tabId); // screenshots + design scrape are done: the page can be put back (see embed.js)
     if (result) { const { html, css, ...design } = result; rec.design = design; rec.html = html || ""; rec.css = css || ""; }
     await libPut(rec);
-    await libDeleteOthers(rec.key, rec.id); // re-capturing a URL replaces the old capture
+    if (!(await libDeleteOthers(rec.key, rec.id, rec.createdAt))) { // a newer capture of this URL is already saved: it wins
+      batchEvent(tabId, "saved", { slices: rec.slices.length, layers: rec.figmaJson.length, design: !!rec.design, sent: false, superseded: true });
+      showToast(tabId, "A newer capture of this page is already saved — keeping the newer one.");
+      return;
+    }
     const sent = await pushToBridge(rec).catch((e) => { console.warn("[fiGapture] bridge push failed", e); return false; });
     batchEvent(tabId, "saved", { slices: rec.slices.length, layers: rec.figmaJson.length, design: !!rec.design, sent });
     showToast(tabId, `Saved to Library: Figma data + ${rec.slices.length} screenshot${rec.slices.length === 1 ? "" : "s"}${rec.design ? " + design system" : ""}${sent ? " — sent to Figma Bridge" : ""}. Library: Alt+L`);

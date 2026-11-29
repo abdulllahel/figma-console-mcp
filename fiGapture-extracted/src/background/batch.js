@@ -122,10 +122,17 @@ async function batchWindow(url) {
     if (batch.windowId || batch.windowPromise) return batchWindow(url);
     const size = src && src.width > 500 ? { width: src.width, height: src.height, left: src.left, top: src.top } : { width: 1440, height: 900 };
     // A blank tab stays in front: the front tab of a minimised window stops rendering, the hidden ones do not.
-    const p = chrome.windows.create({ url: "about:blank", focused: false, ...size }).then(async (w) => {
-      if (src) await chrome.windows.update(src.id, { focused: true }).catch(() => {}); // stay in the user's window
-      return w;
-    });
+    // Minimised: it never comes to the front or switches the screen. If the browser refuses, an unfocused
+    // window behind the user's one, and the user's window is given back the focus at once.
+    const back = () => (src ? chrome.windows.update(src.id, { focused: true }).catch(() => {}) : null);
+    // (Chrome on macOS creates it as a normal window whatever is asked, so it is minimised straight after.)
+    const p = chrome.windows.create({ url: "about:blank", state: "minimized" })
+      .catch(() => chrome.windows.create({ url: "about:blank", focused: false, ...size }))
+      .then(async (w) => {
+        if (w.state !== "minimized") await chrome.windows.update(w.id, { state: "minimized" }).catch(() => {});
+        if (src && !(await chrome.windows.get(src.id).catch(() => ({}))).focused) await back();
+        return w;
+      });
     Object.defineProperty(batch, "windowPromise", { value: p, configurable: true, enumerable: false });
     const w = await p.finally(() => { delete batch.windowPromise; });
     batch.windowId = w.id;
@@ -137,7 +144,10 @@ async function batchWindow(url) {
 }
 async function batchOpen(it) {
   if (it.tabId) { try { await chrome.tabs.get(it.tabId); return it.tabId; } catch (e) { it.tabId = null; } }
-  it.tabId = await batchWindow(it.url);
+  // Links the user pasted open as background tabs in the user's own window (nothing comes to the front);
+  // sub-pages go to the separate minimised window.
+  if (it.kind === "main" && batch.sourceWindow) it.tabId = await chrome.tabs.create({ windowId: batch.sourceWindow, url: it.url, active: false }).then((t) => t.id, () => null);
+  if (!it.tabId) it.tabId = await batchWindow(it.url);
   it.openedAt = Date.now();
   batchSave();
   return it.tabId;
@@ -335,6 +345,16 @@ async function batchMessage(m, tab) {
     }
     case "batch:stop": await batchStop(); return { ok: true, state: batchView() };
     case "batch:clear": if (batch && !batch.running) { batch = null; batchSave(true); } return { ok: true, state: batchView() };
+    case "batch:clearItems": {
+      // Selected rows (a link takes its sub-pages with it). Only after the capture has ended.
+      if (batch && !batch.running && Array.isArray(m.ids)) {
+        const gone = new Set(m.ids.map(String));
+        batch.items = batch.items.filter((i) => !gone.has(i.id) && !(i.parent && gone.has(i.parent)));
+        if (!batch.items.length) batch = null;
+        batchSave(true);
+      }
+      return { ok: true, state: batchView() };
+    }
     case "batch:retry":
       if (!batch || !(await batchAllowed())) return { ok: false, state: batchView() };
       batch.items.forEach((i) => { if (/^(failed|blocked|cancelled)$/.test(i.status)) { i.status = "queued"; i.tries = 0; i.error = ""; i.pct = 0; } });

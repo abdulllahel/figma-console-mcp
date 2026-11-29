@@ -3625,7 +3625,10 @@ function renderReport(root) {
           (j.captures || []).forEach(function (c) { c.port = port; all.push(c); });
         } catch (e) { delete known[port]; }
       }));
-      var seen = {}; captures = all.filter(function (c) { if (seen[c.id]) return false; seen[c.id] = 1; return true; });
+      // One capture per page: when the same link was captured twice (also across several servers), the newest one wins.
+      var newest = {};
+      all.forEach(function (c) { var k = c.key || c.url || c.id, o = newest[k]; if (!o || (c.createdAt || 0) > (o.createdAt || 0)) newest[k] = c; });
+      captures = Object.keys(newest).map(function (k) { return newest[k]; });
       captures.sort(function (a, b) { var ha = hostOf(a.url), hb = hostOf(b.url); return ha === hb ? (pathOf(a.url).localeCompare(pathOf(b.url)) || (b.createdAt || 0) - (a.createdAt || 0)) : ha.localeCompare(hb); }); // the newest capture of a page first
       var sig = captures.map(function (c) { return c.id + ':' + c.sliceCount; }).join('|');
       if (sig !== lastSig) { lastSig = sig; if (!busy) rerender(); }
@@ -3735,9 +3738,30 @@ function renderReport(root) {
         return p ? at + '="' + p.hex + '"' + (p.a < 1 ? ' ' + at + '-opacity="' + p.a + '"' : '') : all;
       });
     }
+    // Empty see-through elements are left out of the capture. In a flex row/column the boxes after them then
+    // close up in Figma (a pixel staircase became solid bars). The gap each left is given back as a margin.
+    function fixFlowGaps(n) {
+      var s = n.styles || {}, r = n.rect; if (!r || !/^(inline-)?flex$/.test(s.display || '') || /wrap/.test(s.flexWrap || '')) return;
+      var col = /^column$/.test(s.flexDirection || ''); if (!col && s.flexDirection && s.flexDirection !== 'row') return;
+      if (s.justifyContent && !/^(normal|flex-start|start|left|top)$/.test(s.justifyContent)) return;
+      var P = function (v) { var f = parseFloat(v); return isNaN(f) ? 0 : f; };
+      var kids = (n.childNodes || []).filter(function (k) { var ks = k.styles || {}; return k.nodeType === 1 && k.rect && ks.display !== 'none' && !/^(absolute|fixed)$/.test(ks.position || '') && (!ks.transform || ks.transform === 'none'); });
+      if (kids.length < 2 || kids.length !== (n.childNodes || []).filter(function (k) { return k.nodeType === 1; }).length) return;
+      var A = col ? 'y' : 'x', L = col ? 'height' : 'width', M1 = col ? 'marginTop' : 'marginLeft', M2 = col ? 'marginBottom' : 'marginRight';
+      var gap = P(col ? (s.rowGap || s.gap) : (s.columnGap || s.gap)), cur = r[A] + P(col ? s.paddingTop : s.paddingLeft) + P(col ? s.borderTopWidth : s.borderLeftWidth);
+      kids.forEach(function (k, i) {
+        var ks = k.styles = k.styles || {}, m1 = P(ks[M1]), extra = k.rect[A] - (cur + (i ? gap : 0) + m1);
+        if (extra > 0.5) ks[M1] = (m1 + extra) + 'px';
+        cur = k.rect[A] + k.rect[L] + P(ks[M2]);
+      });
+    }
+    // A picture type with parameters ("image/svg+xml;charset=utf-8") is skipped by Figma: the picture stays empty.
+    function fixAssetTypes(j) {
+      Object.keys(j.assets || {}).forEach(function (k) { var b = j.assets[k] && j.assets[k].blob; if (b && typeof b.type === 'string' && b.type.indexOf(';') > 0) b.type = b.type.split(';')[0].trim(); });
+    }
     function fixSvgs(j) {
-      var walk = function (n) { if (!n) return; if (n.tag === 'SVG' && typeof n.content === 'string') n.content = fixSvgColors(inlineUse(n.content), (n.styles || {}).color || (n.computedStyles || {}).color); fixBg(n); (n.childNodes || []).forEach(walk); };
-      walk(j.root); return j;
+      var walk = function (n) { if (!n) return; if (n.tag === 'SVG' && typeof n.content === 'string') n.content = fixSvgColors(inlineUse(n.content), (n.styles || {}).color || (n.computedStyles || {}).color); fixBg(n); fixFlowGaps(n); (n.childNodes || []).forEach(walk); };
+      walk(j.root); fixAssetTypes(j); return j;
     }
     // A capture made while its tab had no real window size (text one letter per line) is never pasted.
     function brokenSize(x, pl) { var w = x.documentRect && x.documentRect.width, v = x.viewportRect && x.viewportRect.width; return (v > 0 && v < 300) || (w > 0 && pl.pageWidth && w < 0.5 * pl.pageWidth); }
@@ -3993,6 +4017,17 @@ function renderReport(root) {
       if (!any) return null;
       return new Uint8Array(await (await cv.convertToBlob({ type: 'image/png' })).arrayBuffer());
     }
+    // Does visible text sit inside box o ({x, y, w, h}, page coordinates) on captured page j?
+    function textIn(j, o) {
+      var hit = false;
+      var walk = function (n, parentRect) {
+        if (hit || !n) return;
+        if (n.nodeType === 3) { var r = parentRect; if (r && /\S/.test(n.text || '') && r.x < o.x + o.w && r.x + r.width > o.x && r.y < o.y + o.h && r.y + r.height > o.y) hit = true; return; }
+        var s = n.styles || {}; if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return;
+        (n.childNodes || []).forEach(function (k) { walk(k, n.rect || parentRect); });
+      };
+      walk(j.root, null); return hit;
+    }
     function near(a, b, t) { return Math.abs(a.x - b[0]) <= t && Math.abs(a.y - b[1]) <= t && Math.abs(a.w - b[2]) <= t && Math.abs(a.h - b[3]) <= t; }
     async function fixPage(c, pl, j, n) {
       var info = fsBoxes(j), boxes = info.boxes, grads = info.grads, page = { name: hostOf(c.url) + pathOf(c.url) + ' — Figma page' + (n ? ' ' + (n + 1) : ''), docW: (j.documentRect && j.documentRect.width) || 0, docH: (j.documentRect && j.documentRect.height) || 0, boxes: boxes, grads: grads, texts: info.texts, videos: [], canvases: [], notes: [] };
@@ -4022,9 +4057,16 @@ function renderReport(root) {
         if (!bytes) { page.notes.push('video ' + (vi + 1) + ': no picture available'); continue; }
         page.videos.push({ bx: boxFor('VIDEO', v), bytes: bytes, r: v.r || [], fit: bytes && how === 'screenshot' ? 'cover' : (v.fit || 'cover'), how: how });
       }
+      // <canvas>: its picture -> else (the browser refused it, e.g. WebGL) a crop of the screenshot,
+      // only where no text sits on it (the text is a layer of its own). Stacked copies of one canvas count once.
+      var cvDone = [];
       for (var ci = 0; ci < (ex.canvases || []).length; ci++) {
-        var cvx = ex.canvases[ci]; if (!cvx.data || cvx.x + cvx.w <= 0 || cvx.x >= page.docW || cvx.y >= page.docH) continue;
-        try { var cb = await imageBytes(cvx.data); if (cb) page.canvases.push({ bx: boxFor('CANVAS', cvx), bytes: cb, r: cvx.r || [], fit: 'cover' }); } catch (e) { /* skip this canvas */ }
+        var cvx = ex.canvases[ci]; if (cvx.x + cvx.w <= 0 || cvx.x >= page.docW || cvx.y >= page.docH || cvx.w < 8 || cvx.h < 8) continue;
+        if (cvDone.some(function (q) { return near(q, [cvx.x, cvx.y, cvx.w, cvx.h], 3); })) continue;
+        var cb = null;
+        try { if (cvx.data) cb = await imageBytes(cvx.data); } catch (e) { cb = null; }
+        try { if (!cb && !textIn(j, cvx)) cb = await cropShot(pl, cvx.x, cvx.y, cvx.w, cvx.h); } catch (e) { cb = null; }
+        if (cb) { cvDone.push(cvx); page.canvases.push({ bx: boxFor('CANVAS', cvx), bytes: cb, r: cvx.r || [], fit: 'cover' }); }
       }
       return page;
     }

@@ -358,7 +358,14 @@ export class FigmaWebSocketServer extends EventEmitter {
         const c = JSON.parse(buf.toString('utf8'));
         if (!c || typeof c.id !== 'string' || !/^[A-Za-z0-9_\-]+$/.test(c.id)) { json(400, { error: 'bad id' }); return; }
         c._bytes = buf.length;
-        // Re-capturing the same URL replaces the older capture.
+        // Re-capturing the same URL replaces the older capture: the one started last wins,
+        // even when an older capture finishes uploading after it.
+        for (const [id, old] of this.fiGaptureCaptures) {
+          if (id !== c.id && c.key && old.key === c.key && (old.createdAt || 0) > (c.createdAt || 0)) {
+            json(200, { ok: true, id: old.id, superseded: true, count: this.fiGaptureCaptures.size });
+            return;
+          }
+        }
         for (const [id, old] of this.fiGaptureCaptures) {
           if (id === c.id || (c.key && old.key === c.key)) { this.fiGaptureBytes -= old._bytes || 0; this.fiGaptureCaptures.delete(id); }
         }

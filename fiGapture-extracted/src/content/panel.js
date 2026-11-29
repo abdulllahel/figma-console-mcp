@@ -18,8 +18,8 @@
   .fgp-panel.open { display:flex; } .fgp-panel > * { flex:none; }
   .fgp-btn { width:100%; min-height:40px; padding:8px 12px; border:1px solid transparent; border-radius:10px; font-weight:600 !important; background:var(--accent-color); color:var(--accent-text) !important; cursor:pointer; }
   .fgp-btn:hover { filter:brightness(1.08); } .fgp-btn:disabled { opacity:.45; cursor:default; filter:none; }
-  .fgp-btn.ghost { background:transparent; border-color:#4b5a30; color:var(--text-primary) !important; } .fgp-btn.ghost:hover { background:rgba(255,255,255,.06); filter:none; }
-  .fgp-row { display:flex; gap:8px; align-items:center; } .fgp-row .fgp-btn { min-height:34px; padding:5px 8px; font-size:12px; }
+  .fgp-btn.fgp-ghost { background:transparent; border-color:#4b5a30; color:var(--text-primary) !important; } .fgp-btn.fgp-ghost:hover { background:rgba(255,255,255,.06); filter:none; }
+  .fgp-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex-shrink:0; } .fgp-panel > *, .fgp-queue > * { flex-shrink:0; } .fgp-row .fgp-btn { width:auto; flex:1 1 0; min-height:34px; padding:5px 8px; font-size:12px; white-space:nowrap; }
   .fgp-label { font-weight:600; } .fgp-sub { font-size:12px; color:var(--text-muted); } .fgp-err { font-size:12px; color:#ffb4a6; }
   .fgp-col { display:flex; flex-direction:column; gap:7px; }
   .fgp textarea { display:block; width:100%; height:92px; resize:vertical; padding:9px 10px; border-radius:10px; border:1px solid #4b5a30; background:#0e1208; color:var(--text-primary); font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; outline:none; cursor:text; user-select:text; -webkit-user-select:text; }
@@ -32,7 +32,7 @@
   .fgp-bar { height:6px; border-radius:3px; background:#333c22; overflow:hidden; } .fgp-fill { height:100%; width:0; background:var(--accent-color); transition:width .4s ease; }
   .fgp-list { display:flex; flex-direction:column; max-height:190px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#4b5a30 transparent; }
   .fgp-item { display:flex; align-items:flex-start; gap:8px; padding:5px 0; font-size:12px; border-top:1px solid #262d18; } .fgp-item:first-child { border-top:0; } .fgp-item.sub { padding-left:16px; }
-  .fgp-item .t { flex:1; min-width:0; } .fgp-item .u { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .fgp-item .e { color:#ffb4a6; font-size:11px; }
+  .fgp-item .t { flex:1; min-width:0; } .fgp-pick { flex:none; width:14px; height:14px; margin:2px 0 0; accent-color:#9DBA4C; cursor:pointer; } .fgp-item .u { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .fgp-item .e { color:#ffb4a6; font-size:11px; }
   .fgp-item .s { flex:none; color:var(--text-muted); font-variant-numeric:tabular-nums; } .fgp-item.done .s { color:#c4dd78; } .fgp-item.failed .s, .fgp-item.blocked .s { color:#ffb4a6; }
   .fgp-dot { flex:none; width:12px; height:12px; margin-top:3px; border-radius:6px; border:2px solid #56633c; } .fgp-item.done .fgp-dot { background:#9DBA4C; border-color:#9DBA4C; } .fgp-item.failed .fgp-dot, .fgp-item.blocked .fgp-dot { background:#ff8c78; border-color:#ff8c78; } .fgp-item.busy .fgp-dot { border-color:#9DBA4C; border-right-color:transparent; animation:fgp-spin .8s linear infinite; }
   @keyframes fgp-spin { to { transform:rotate(360deg); } }
@@ -98,12 +98,18 @@
     u.stop.style.display = s.running ? "" : "none";
     u.retry.style.display = !s.running && s.failed + s.blocked + s.cancelled ? "" : "none";
     u.clear.style.display = s.running ? "none" : "";
+    mem.sel = new Set([...(mem.sel || [])].filter((id) => s.items.some((i) => i.id === id)));
+    u.clearSel.style.display = s.running ? "none" : "";
+    u.clearSel.disabled = !mem.sel.size;
+    u.clearSel.textContent = mem.sel.size ? `Clear selected (${mem.sel.size})` : "Clear selected";
     const sig = s.items.map((i) => i.id).join();
     if (u.list.dataset.sig !== sig) {
       u.list.dataset.sig = sig; u.list.replaceChildren(); u.rows = {};
       s.items.forEach((i) => {
         const r = el("div"), t = el("div", "t"), a = el("div", "u", short(i.url)), e = el("div", "e"), st = el("div", "s");
-        a.title = i.url; t.append(a, e); r.append(el("div", "fgp-dot"), t, st); u.list.append(r); u.rows[i.id] = { r, e, st };
+        const pick = el("input", "fgp-pick"); pick.type = "checkbox"; pick.setAttribute("aria-label", "Select " + short(i.url));
+        pick.addEventListener("change", () => { mem.sel = mem.sel || new Set(); if (pick.checked) mem.sel.add(i.id); else mem.sel.delete(i.id); paint(); });
+        a.title = i.url; t.append(a, e); r.append(pick, el("div", "fgp-dot"), t, st); u.list.append(r); u.rows[i.id] = { r, e, st, pick };
       });
     }
     s.items.forEach((i) => {
@@ -112,6 +118,7 @@
       w.r.className = "fgp-item" + (i.kind === "sub" ? " sub" : "") + " " + (busy ? "busy" : i.status);
       w.st.textContent = STATUS[i.status] + (i.status === "capturing" && i.pct ? ` ${i.pct}%` : "");
       w.e.textContent = i.error; w.e.style.display = i.error ? "" : "none";
+      w.pick.style.display = s.running ? "none" : ""; w.pick.checked = !!(mem.sel && mem.sel.has(i.id));
     });
   }
   async function poll(once) {
@@ -164,16 +171,17 @@
     start.addEventListener("click", async () => {
       start.disabled = true;
       const r = await act({ action: "batch:start", text: mem.text, subs: await readSubs() });
-      if (r.ok) { mem.text = ""; mem.parsed = null; ta.value = ""; mem.note = "Capturing in a separate window. You can keep working here."; paint(); }
+      if (r.ok) { mem.text = ""; mem.parsed = null; ta.value = ""; mem.note = "Links open as background tabs in this window, sub-pages in a minimised window. You can keep working here."; paint(); }
     });
     links.append(info, err, sw, counts, start, note);
 
     const queue = el("div", "fgp-queue fgp-col"), count = el("div", "fgp-count"), countL = el("span"), countR = el("span"), bar = el("div", "fgp-bar"), fill = el("div", "fgp-fill"), meta = el("div", "fgp-sub"), list = el("div", "fgp-list"), row = el("div", "fgp-row");
     bar.append(fill); count.append(countL, countR); countL.setAttribute("aria-live", "polite");
-    const stop = el("button", "fgp-btn ghost", "Stop"), retry = el("button", "fgp-btn ghost", "Retry the rest"), clear = el("button", "fgp-btn ghost", "Clear list");
-    stop.addEventListener("click", () => act({ action: "batch:stop" })); retry.addEventListener("click", () => act({ action: "batch:retry" })); clear.addEventListener("click", () => act({ action: "batch:clear" }));
-    list.addEventListener("click", (e) => { const id = ui && Object.keys(ui.rows).find((k) => ui.rows[k].r.contains(e.target)); if (id) send({ action: "batch:show", id }); });
-    row.append(stop, retry, clear); queue.append(count, bar, meta, list, row); queue.style.display = "none";
+    const stop = el("button", "fgp-btn fgp-ghost", "Stop"), retry = el("button", "fgp-btn fgp-ghost", "Retry the rest"), clear = el("button", "fgp-btn fgp-ghost", "Clear all"), clearSel = el("button", "fgp-btn fgp-ghost", "Clear selected");
+    stop.addEventListener("click", () => act({ action: "batch:stop" })); retry.addEventListener("click", () => act({ action: "batch:retry" })); clear.addEventListener("click", () => { mem.sel = new Set(); act({ action: "batch:clear" }); });
+    clearSel.addEventListener("click", () => { const ids = [...(mem.sel || [])]; mem.sel = new Set(); if (ids.length) act({ action: "batch:clearItems", ids }); });
+    list.addEventListener("click", (e) => { if (e.target.closest(".fgp-pick")) return; const id = ui && Object.keys(ui.rows).find((k) => ui.rows[k].r.contains(e.target)); if (id) send({ action: "batch:show", id }); });
+    row.append(stop, retry, clearSel, clear); queue.append(count, bar, meta, list, row); queue.style.display = "none";
 
     const tiles = el("div", "fgp-tiles");
     const tile = (label, key, node, run) => {
@@ -194,7 +202,7 @@
 
     panel.append(here, links, queue, el("div", "fgp-label", "Tools"), tiles);
     dock.append(main, arrow); wrap.append(dock, panel); container.append(wrap);
-    ui = { wrap, badge, sw, swTitle, counts, countBtns, info, err, note, start, queue, countL, countR, fill, meta, list, stop, retry, clear, rows: {} };
+    ui = { wrap, badge, sw, swTitle, counts, countBtns, info, err, note, start, queue, countL, countR, fill, meta, list, stop, retry, clear, clearSel, rows: {} };
     setOpen(api.isOpen());
     requestAnimationFrame(() => { paint(); poll(); });
   };
