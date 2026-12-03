@@ -41,6 +41,10 @@
   .fgp-tile:hover { background:rgba(255,255,255,.11); } .fgp-tile .btn { width:28px !important; height:28px !important; padding:0 !important; background:transparent !important; transform:none !important; pointer-events:none; } .fgp-tile .btn-tooltip { display:none !important; } .fgp-tile .preset-anchor, .fgp-tile .more-options-container { display:flex; }
   .fgp-tile .n { font-size:11px; line-height:1.25; } .fgp-tile .k { color:var(--text-muted); }
   .fgp :is(button,textarea,.fgp-tile):focus-visible { outline:2px solid #c9da8e; outline-offset:2px; }
+  .fgp-fmt { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; } .fgp-fmt .fgp-n { height:auto; min-height:34px; padding:4px 2px; font-size:11px; line-height:1.25; }
+  .fgp-n[aria-checked=true] { background:var(--accent-color); border-color:var(--accent-color); color:var(--accent-text) !important; }
+  .fgp-fonts .fgp-list { max-height:240px; } .fgp-fname { font-size:15px; line-height:1.3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .fgp-fmeta { font-size:11px; color:var(--text-muted); }
+  .fgp-all { display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer; } .fgp-tag { color:#c4dd78; }
   @media (prefers-reduced-motion:reduce) { .fgp * { animation:none !important; transition:none !important; } }
   `;
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; if (tag === "button") e.type = "button"; return e; };
@@ -136,6 +140,101 @@
   }
   async function act(m) { mem.err = ""; mem.note = ""; const r = await send(m); if (r.state !== undefined) mem.state = r.state; if (!r.ok && r.error) mem.err = r.error; paint(); poll(); return r; }
 
+
+  // ---- Fonts on this page: find the page's web fonts, pick some, download them as one .zip ----
+  const FORMATS = [
+    { id: "desktop", label: "Desktop\nTTF / OTF", hint: "Installs on Mac and Windows (TTF, or OTF for PostScript-outline fonts)." },
+    { id: "woff", label: "Web\nWOFF", hint: "WOFF web font, for websites. Not for installing on a computer." },
+    { id: "original", label: "Original\nas served", hint: "The exact files this site serves (usually WOFF2)." },
+  ];
+  const fmem = { list: null, sel: new Set(), format: "desktop", busy: false, status: "", err: "", needAccess: false, host: "" };
+  try { chrome.storage.local.get("fiGaptureFontFormat").then((x) => { if (FORMATS.some((f) => f.id === x.fiGaptureFontFormat)) { fmem.format = x.fiGaptureFontFormat; paintFonts(); } }).catch(() => {}); } catch (e) {}
+  let fui = null;
+  async function fontsReady() {
+    if (window.__fgFonts && window.__fgFontConv) return true;
+    const r = await send({ action: "fonts:inject" });
+    if (!r.ok) { fmem.err = r.error || "Could not load the font finder."; return false; }
+    return !!window.__fgFonts;
+  }
+  async function findFonts() {
+    fmem.busy = true; fmem.err = ""; fmem.status = "Looking for fonts …"; fmem.needAccess = false; paintFonts();
+    try {
+      if (!(await fontsReady())) return;
+      const list = await window.__fgFonts.find();
+      fmem.list = list; fmem.host = location.hostname; fmem.sel = new Set(list.map((f) => f.id));
+      fmem.status = list.length ? "" : "No downloadable web fonts on this page (it may use only system fonts).";
+    } catch (e) { fmem.err = "Could not read the fonts: " + (e.message || e); }
+    finally { fmem.busy = false; paintFonts(); }
+  }
+  async function downloadFonts() {
+    const items = (fmem.list || []).filter((f) => fmem.sel.has(f.id));
+    if (!items.length) return;
+    fmem.busy = true; fmem.err = ""; fmem.needAccess = false; paintFonts();
+    try {
+      if (!(await fontsReady())) return;
+      const r = await window.__fgFonts.download(items, fmem.format, (i, n) => { fmem.status = i < n ? `Downloading ${i + 1} of ${n} …` : "Making the .zip …"; paintFonts(); });
+      fmem.needAccess = !!r.needAccess;
+      if (r.ok) fmem.status = `Saved "${r.name}": ${r.count} font file${r.count === 1 ? "" : "s"}` + (r.failed.length ? `. ${r.failed.length} could not be downloaded (listed in the .zip).` : ".");
+      else { fmem.status = ""; fmem.err = r.failed.length ? `None could be downloaded: ${r.failed[0].error}` : "Nothing to download."; }
+      if (fmem.needAccess) fmem.err = (fmem.err ? fmem.err + " " : "") + "Some fonts are on another site that fiGapture may not read yet.";
+    } catch (e) { fmem.err = "Download failed: " + (e.message || e); fmem.status = ""; }
+    finally { fmem.busy = false; paintFonts(); }
+  }
+  function paintFonts() {
+    if (!fui || !fui.box.isConnected) return;
+    const u = fui, list = fmem.list && fmem.host === location.hostname ? fmem.list : null;
+    u.find.disabled = fmem.busy; u.find.textContent = list ? "Find again" : "Find fonts on this page";
+    u.status.textContent = fmem.status; u.status.style.display = fmem.status ? "" : "none";
+    u.err.textContent = fmem.err; u.err.style.display = fmem.err ? "" : "none";
+    u.access.style.display = fmem.needAccess ? "" : "none";
+    u.picker.style.display = list && list.length ? "" : "none";
+    u.fmtBtns.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.f === fmem.format)));
+    u.hint.textContent = (FORMATS.find((f) => f.id === fmem.format) || FORMATS[0]).hint;
+    if (!list || !list.length) return;
+    fmem.sel = new Set([...fmem.sel].filter((id) => list.some((f) => f.id === id)));
+    const n = fmem.sel.size;
+    u.dl.disabled = fmem.busy || !n;
+    u.dl.textContent = n ? `Download ${n === list.length ? "all " : ""}${n} font${n === 1 ? "" : "s"} (.zip)` : "Select fonts to download";
+    u.allBox.checked = n === list.length; u.allBox.indeterminate = n > 0 && n < list.length;
+    u.allText.textContent = `Select all (${list.length})`;
+    const sig = list.map((f) => f.id).join();
+    if (u.list.dataset.sig !== sig) {
+      u.list.dataset.sig = sig; u.list.replaceChildren(); u.picks = {};
+      list.forEach((f) => {
+        const r = el("label", "fgp-item"), t = el("div", "t"), name = el("div", "fgp-fname", f.family), meta = el("div", "fgp-fmeta");
+        name.style.fontFamily = `"${f.family.replace(/"/g, "")}", sans-serif`; name.style.fontWeight = f.weight.split(/\s+/)[0]; name.style.fontStyle = f.style;
+        meta.textContent = [f.styleName, f.part, (f.format || "?").toUpperCase()].filter(Boolean).join(" · ");
+        if (f.used) { meta.append(" · "); meta.append(el("span", "fgp-tag", "in use")); }
+        const pick = el("input", "fgp-pick"); pick.type = "checkbox"; pick.setAttribute("aria-label", `${f.family} ${f.styleName}`);
+        pick.addEventListener("change", () => { if (pick.checked) fmem.sel.add(f.id); else fmem.sel.delete(f.id); paintFonts(); });
+        t.append(name, meta); r.append(pick, t); u.list.append(r); u.picks[f.id] = pick;
+      });
+    }
+    list.forEach((f) => { const p = u.picks[f.id]; if (p) { p.checked = fmem.sel.has(f.id); p.disabled = fmem.busy; } });
+  }
+  function buildFonts() {
+    const box = el("div", "fgp-col fgp-fonts"), find = el("button", "fgp-btn fgp-ghost", "Find fonts on this page");
+    const status = el("div", "fgp-sub"), err = el("div", "fgp-err"), access = el("button", "fgp-btn fgp-ghost", "Allow access to all sites");
+    const picker = el("div", "fgp-col"), fmt = el("div", "fgp-fmt"), hint = el("div", "fgp-sub");
+    fmt.setAttribute("role", "radiogroup"); fmt.setAttribute("aria-label", "Font format");
+    const fmtBtns = FORMATS.map((f) => {
+      const b = el("button", "fgp-n"); b.dataset.f = f.id; b.setAttribute("role", "radio"); b.title = f.hint;
+      f.label.split("\n").forEach((line, i) => { if (i) b.append(el("br")); b.append(line); });
+      b.addEventListener("click", () => { fmem.format = f.id; try { chrome.storage.local.set({ fiGaptureFontFormat: f.id }); } catch (e) {} paintFonts(); });
+      fmt.append(b); return b;
+    });
+    const all = el("label", "fgp-all"), allBox = el("input", "fgp-pick"), allText = el("span"); allBox.type = "checkbox"; all.append(allBox, allText);
+    allBox.addEventListener("change", () => { const list = fmem.list || []; fmem.sel = allBox.checked ? new Set(list.map((f) => f.id)) : new Set(); paintFonts(); });
+    const list = el("div", "fgp-list"), dl = el("button", "fgp-btn", "Download");
+    find.addEventListener("click", findFonts); dl.addEventListener("click", downloadFonts);
+    access.addEventListener("click", () => send({ action: "fonts:access" }));
+    picker.append(el("div", "fgp-sub", "Format"), fmt, hint, all, list, dl);
+    box.append(el("div", "fgp-label", "Fonts on this page"), find, status, err, access, picker);
+    fui = { box, find, status, err, access, picker, fmtBtns, hint, allBox, allText, list, dl, picks: {} };
+    paintFonts();
+    return box;
+  }
+
   window.__fiGapturePanel = (container, api) => {
     if (!api.root.querySelector("style[data-fgp]")) { const st = el("style"); st.dataset.fgp = "1"; st.textContent = CSS; api.root.appendChild(st); }
     const wrap = el("div", "fgp"), dock = el("div", "fgp-dock"), panel = el("div", "fgp-panel");
@@ -200,7 +299,7 @@
     tile("Tools shown", "", api.more, () => press(api.more));
     tile("Close", "Esc", icon('<path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'), () => api.close());
 
-    panel.append(here, links, queue, el("div", "fgp-label", "Tools"), tiles);
+    panel.append(here, links, queue, buildFonts(), el("div", "fgp-label", "Tools"), tiles);
     dock.append(main, arrow); wrap.append(dock, panel); container.append(wrap);
     ui = { wrap, badge, sw, swTitle, counts, countBtns, info, err, note, start, queue, countL, countR, fill, meta, list, stop, retry, clear, clearSel, rows: {} };
     setOpen(api.isOpen());
