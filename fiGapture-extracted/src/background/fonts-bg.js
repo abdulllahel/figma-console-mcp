@@ -36,3 +36,12 @@ async function fontsMessage(m, tab) {
   }
   return { ok: false, error: "unknown action" };
 }
+
+// Page capture: the page's fonts as desktop files (see __fgFonts.forCapture), for installing on the Figma side.
+async function fontsForCapture(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, world: "ISOLATED", files: FONT_SCRIPTS });
+    const r = await chrome.scripting.executeScript({ target: { tabId }, world: "ISOLATED", func: () => (window.__fgFonts && window.__fgFonts.forCapture ? window.__fgFonts.forCapture() : []) });
+    return (r && r[0] && r[0].result) || [];
+  } catch (e) { console.warn("[fiGapture] fonts for capture", e); return []; }
+}

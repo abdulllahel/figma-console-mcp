@@ -705,6 +705,13 @@ figma.ui.onmessage = async (msg) => {
     figma.ui.postMessage({ type: 'FIGAPTURE_PREFS', value: fsPrefs || null });
     return;
   }
+  // Fonts Figma can use right now (to know which of a page's fonts are missing). Asked again after installing.
+  if (msg.type === 'FIGAPTURE_FONTS_LIST') {
+    var fams = {};
+    try { (await figma.listAvailableFontsAsync()).forEach(function (f) { fams[f.fontName.family.toLowerCase()] = 1; }); } catch (e) { /* none */ }
+    figma.ui.postMessage({ type: 'FIGAPTURE_FONTS', req: msg.req, families: Object.keys(fams) });
+    return;
+  }
   if (msg.type === 'FIGAPTURE_PREFS_SET') { try { await figma.clientStorage.setAsync('fiGaptureChoices', msg.value); } catch (e) { /* storage unavailable: not critical */ } return; }
   if (typeof msg.type === 'string' && msg.type.indexOf('FIGAPTURE_LAYERS_') === 0) { await fiGaptureLayers(msg); return; }
   if (typeof msg.type === 'string' && msg.type.indexOf('TR_') === 0) { await trHandle(msg); return; }
@@ -8104,7 +8111,7 @@ async function fsBuildPage(host, p, x, y) {
   section.x = x; section.y = y;
   var dpr = p.dpr || 1;
   var w = Math.round(p.pageWidth || 1440);
-  var stack = fsFrame('Screenshots', 'VERTICAL', 24, 0);
+  var stack = fsFrame('Screenshots', 'VERTICAL', 0, 0); // no gap: the slices are one continuous page
   var n = p.slices.length;
   for (var i = 0; i < n; i++) {
     var s = p.slices[i];
@@ -8917,6 +8924,7 @@ function fgInter(style) {
 }
 // Fonts this Figma does not have are measured with another font: lines get longer, wrap, and push everything
 // below them down. They become Inter (same weight), spaced so that each text is as wide as it is on the page.
+var fgFontAlias = {}; // css family (lower case) -> { family: name inside the font file, styles: { css style: inner style } }
 async function fgFonts(root, pairs) {
   var st = { replaced: 0, fitted: 0, fonts: {} }, load = {}, sum = {}, todo = [];
   var pt = {}; pairs.forEach(function (p) { pt[p.n.id] = p.t; });
@@ -8935,6 +8943,15 @@ async function fgFonts(root, pairs) {
   var got = await Promise.all(names.map(function (k) { return tryLoad(load[k]); }));
   names.forEach(function (k, q) { have[k] = got[q]; });
   var lost = names.filter(function (k) { return !have[k]; });
+  // A page font installed under its own inner name (e.g. CSS "Tartuffo Trial" is "Tartuffo_Trial" inside the file).
+  var aliased = await Promise.all(lost.map(function (k) {
+    var al = fgFontAlias[String(load[k].family).toLowerCase()];
+    if (!al) return false;
+    var tries = [{ family: al.family, style: (al.styles && al.styles[load[k].style]) || load[k].style }, { family: al.family, style: load[k].style }, { family: al.family, style: 'Regular' }];
+    var go = function (i) { return i >= tries.length ? false : tryLoad(tries[i]).then(function (ok) { if (ok) { sub[k] = tries[i]; st.fonts[k] = tries[i].family + ' ' + tries[i].style; return true; } return go(i + 1); }); };
+    return go(0);
+  }));
+  lost = lost.filter(function (k, i) { return !aliased[i]; });
   await Promise.all(lost.map(function (k) {
     var f = { family: 'Inter', style: fgInter(load[k].style) };
     return tryLoad(f).then(function (ok) { sub[k] = ok ? f : { family: 'Inter', style: 'Regular' }; st.fonts[k] = sub[k].style; return ok || tryLoad(sub[k]); });
@@ -8997,13 +9014,86 @@ async function fgFonts(root, pairs) {
   // 3) apply to the page (no measuring in between)
   todo.forEach(function (o) {
     try {
-      if (o.key) { o.n.setPluginData('fgFont', JSON.stringify(o.list.map(function (q) { return q.fontName; }))); refont(o.n, o); st.replaced++; }
+      if (o.key) {
+        // Remember the page's fonts (by visible-character position, which survives added line breaks) and spacing,
+        // so fgFontsRestore can put them back once Figma has the font (it only sees new fonts after a reload).
+        var chars = o.n.characters, vis = function (i) { var c = 0; for (var z = 0; z < i; z++) if (!/[\s\u200b]/.test(chars.charAt(z))) c++; return c; };
+        var stand = o.list.some(function (q) { var s = sub[key(q.fontName)]; return s && s.family === 'Inter' && q.fontName.family !== 'Inter'; });
+        o.n.setPluginData('fgFont', JSON.stringify({ v: 2, wait: stand, segs: o.list.map(function (q) {
+          var al = fgFontAlias[String(q.fontName.family).toLowerCase()];
+          return { f: q.fontName, ls: q.letterSpacing, a: vis(q.start), b: vis(q.end), al: al ? { family: al.family, style: (al.styles && al.styles[q.fontName.style]) || '' } : null };
+        }) }));
+        refont(o.n, o); st.replaced++;
+      }
       if (o.add && Math.abs(o.add) > 0.01) space(o.n, o, o.add);
       if (o.t && o.t[7] && o.t[7].length && !o.list.some(function (q) { return !have[key(q.fontName)] && !sub[key(q.fontName)]; })) breaks(o.n, o.t);
     } catch (e) { /* not editable */ }
   });
   return st;
 }
+// Texts pasted while Figma did not have the page's font got Inter as a stand-in (Figma lists fonts installed while
+// it runs only after a reload). Whenever the plugin opens or the page changes, texts still waiting get their real
+// font and spacing back if Figma has it now. Runs on the current page only; texts already done are skipped.
+var fgRestoreBusy = false;
+async function fgFontsRestore() {
+  if (fgRestoreBusy) return null;
+  fgRestoreBusy = true;
+  var st = { checked: 0, fixed: 0, waiting: 0 };
+  try {
+    var nodes = figma.currentPage.findAllWithCriteria({ types: ['TEXT'], pluginData: { keys: ['fgFont'] } });
+    var avail = {}, tried = {};
+    var can = async function (f) {
+      var k = f.family + '|' + f.style; if (k in tried) return tried[k];
+      try { await figma.loadFontAsync(f); tried[k] = true; } catch (e) { tried[k] = false; }
+      return tried[k];
+    };
+    var pick = async function (s) {
+      var tries = [s.f];
+      if (s.al) { if (s.al.style) tries.push({ family: s.al.family, style: s.al.style }); tries.push({ family: s.al.family, style: s.f.style }); }
+      for (var i = 0; i < tries.length; i++) if (await can(tries[i])) return tries[i];
+      return null;
+    };
+    for (var ni = 0; ni < nodes.length; ni++) {
+      var n = nodes[ni], d = null;
+      try { d = JSON.parse(n.getPluginData('fgFont') || 'null'); } catch (e) { d = null; }
+      if (!d || d.v !== 2 || !d.wait || !d.segs || !d.segs.length || n.removed) continue;
+      st.checked++;
+      var fonts = [], ok = true;
+      for (var si = 0; si < d.segs.length; si++) { var f = await pick(d.segs[si]); if (!f) { ok = false; break; } fonts.push(f); }
+      if (!ok) { st.waiting++; continue; }
+      try {
+        // what Figma shows now must be loaded before the text can be edited
+        var cur = n.getStyledTextSegments(['fontName']);
+        for (var ci = 0; ci < cur.length; ci++) if (!(await can(cur[ci].fontName))) { ok = false; break; }
+        if (!ok) { st.waiting++; continue; }
+        var chars = n.characters, idx = [0], c = 0; // idx[v] = index of the v-th visible character
+        for (var z = 0; z < chars.length; z++) if (!/[\s\u200b]/.test(chars.charAt(z))) { c++; idx[c] = z + 1; }
+        var at = function (v) { return v >= c ? chars.length : (v <= 0 ? 0 : idx[v]); };
+        var ax = n.absoluteBoundingBox, align = n.textAlignHorizontal, auto = n.textAutoResize === 'WIDTH_AND_HEIGHT';
+        n.fontName = fonts[0];
+        d.segs.forEach(function (s, i) {
+          var a = i === 0 ? 0 : at(s.a), b = i === d.segs.length - 1 ? chars.length : at(s.b);
+          if (b <= a) return;
+          n.setRangeFontName(a, b, fonts[i]);
+          if (s.ls) n.setRangeLetterSpacing(a, b, s.ls);
+        });
+        // a text that sizes itself keeps its centre / right edge where the page had it
+        if (auto && ax) {
+          var bx = n.absoluteBoundingBox;
+          if (bx && align === 'CENTER') n.x += (ax.x + ax.width / 2) - (bx.x + bx.width / 2);
+          else if (bx && align === 'RIGHT') n.x += (ax.x + ax.width) - (bx.x + bx.width);
+        }
+        d.wait = false; n.setPluginData('fgFont', JSON.stringify(d));
+        st.fixed++;
+      } catch (e) { st.waiting++; }
+    }
+    if (st.fixed) figma.notify('fiGapture: ' + st.fixed + (st.fixed === 1 ? ' text now uses' : ' texts now use') + ' the site fonts' + (st.waiting ? ' (' + st.waiting + ' still waiting for their font)' : ''));
+  } catch (e) { st.error = String(e && e.message || e); }
+  finally { fgRestoreBusy = false; }
+  return st;
+}
+setTimeout(function () { fgFontsRestore(); }, 1500);
+figma.on('currentpagechange', function () { fgFontsRestore(); });
 function fgDrift(p) {
   var a = fgAbs(p.n), t = p.t; if (!a) return null;
   var tall = a.h > t[4] + 0.6 * (t[4] / Math.max(1, t[6]));
@@ -9400,7 +9490,32 @@ function alPage(root, opt) {
 // ---- END fiGapture auto layout ----
 
 // Apply the fixes to the pasted layers of one or more captured pages (message FIGAPTURE_LAYERS_FIX).
+// Safety net for smooth-scroll sites (the extension normally switches smooth scrolling off before capture):
+// a page-wide frame much shorter than the page that clips a child more than twice its own height is the
+// site's one-screen scroll window. Unclip it and let it take the content's height, so the whole page shows.
+function fsUnclipScroller(fr) {
+  var fixed = 0;
+  var walk = function (n, depth) {
+    if (depth > 5 || !n.children) return;
+    n.children.forEach(function (c) {
+      if (c.type === 'FRAME' && c.clipsContent && c.width >= fr.width * 0.9 && c.height < fr.height * 0.5 && c.children && c.children.length) {
+        var tall = 0; c.children.forEach(function (k) { tall = Math.max(tall, k.y + k.height); });
+        if (tall > c.height * 2) {
+          c.clipsContent = false;
+          try { if (c.layoutMode && c.layoutMode !== 'NONE') c.layoutSizingVertical = 'HUG'; else c.resizeWithoutConstraints(c.width, tall); }
+          catch (e) { try { c.resizeWithoutConstraints(c.width, tall); } catch (e2) {} }
+          fixed++;
+          return; // the content inside is the page itself: nothing deeper to unclip for this reason
+        }
+      }
+      walk(c, depth + 1);
+    });
+  };
+  walk(fr, 0);
+  return fixed;
+}
 async function fsFixLayers(sec, msg, reply) {
+  fgFontAlias = (msg.options && msg.options.fontAlias) || {};
   if (msg.manual) {
     // Layers pasted by hand land as a new top-level frame next to the Section: move them in first.
     var arrived = fsNewTopLevel(sec);
@@ -9416,6 +9531,7 @@ async function fsFixLayers(sec, msg, reply) {
     used[fr.id] = 1;
     var one;
     try { one = await fgFixPage(fr, pg, msg.options || {}); } catch (e) { one = { name: pg.name, error: String(e && e.message || e) }; }
+    try { one.unclipped = fsUnclipScroller(fr); } catch (e) {}
     // Last step: auto layout everywhere, every layer staying where it is now.
     try { var al = alPage(fr); one.auto = { frames: al.flow, pinned: al.newAbs, moved: al.moved, worst: al.worst }; }
     catch (e) { one.autoError = String(e && e.message || e); }

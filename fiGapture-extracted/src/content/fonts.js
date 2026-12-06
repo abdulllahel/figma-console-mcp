@@ -208,5 +208,40 @@
     return { ok: true, count: files.length - (failed.length ? 1 : 0), failed, needAccess, bytes: blob.size, name: a.download };
   }
 
-  window.__fgFonts = { find, download, parseSrc, zip };
+  // For a page capture: the fonts the page uses, one desktop file (TTF/OTF) per family and style, so the
+  // Figma side can install the ones this computer does not have. Latin part only when a style is split.
+  const bytesToB64 = (b) => { let bin = ""; for (let i = 0; i < b.length; i += 8192) bin += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); return btoa(bin); };
+  async function forCapture(maxBytes) {
+    const conv = window.__fgFontConv;
+    if (!conv) return [];
+    let list = await find();
+    const used = list.filter((f) => f.used);
+    if (used.length) list = used;
+    const isLatin = (f) => !f.part || f.part === "Latin";
+    const pick = new Map();
+    list.forEach((f) => {
+      const k = f.family.toLowerCase() + "|" + f.styleName, cur = pick.get(k);
+      if (!cur || (isLatin(f) && !isLatin(cur))) pick.set(k, f);
+    });
+    const out = [], limit = maxBytes || 30 * 1024 * 1024;
+    let total = 0;
+    for (const f of pick.values()) {
+      let o = null;
+      for (const src of srcOrder(f, "desktop")) { try { o = await conv.convert(await getBytes(src.url), "desktop"); break; } catch (e) {} }
+      if (!o || total + o.bytes.length > limit) continue;
+      total += o.bytes.length;
+      let style = f.styleName;
+      if (/Variable/.test(style) && !hasTable(o.bytes, "fvar")) style = style.replace("Variable", WEIGHTS[Math.round(os2Weight(o.bytes) / 100) * 100] || "Regular").replace("Regular Italic", "Italic");
+      let names = null; try { names = conv.names(o.bytes); } catch (e) {}
+      out.push({
+        family: f.family, style, weight: f.weight, italic: /italic|oblique/i.test(f.style),
+        internalFamily: (names && (names[16] || names[1])) || f.family, internalStyle: (names && (names[17] || names[2])) || style,
+        file: safe(f.family).replace(/ /g, "") + "-" + safe(style).replace(/ /g, "") + "." + o.ext,
+        b64: bytesToB64(o.bytes),
+      });
+    }
+    return out;
+  }
+
+  window.__fgFonts = { find, download, parseSrc, zip, forCapture };
 })();

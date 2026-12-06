@@ -3579,13 +3579,13 @@ function renderReport(root) {
     // ---- what to paste: Figma layers / Screenshot / DS. Universal choice + one optional choice per website,
     //      remembered across sessions (localStorage when the plugin window allows it, else figma.clientStorage).
     var PREF_KEY = 'fiGapture.pasteChoices.v1';
-    var choices = { uni: { figma: true, shot: true, ds: true }, sites: {}, pin: true };
+    var choices = { uni: { figma: true, shot: true, ds: true, fonts: true }, sites: {}, pin: true };
     var prefsTouched = false, fsFixNote = '';
-    var CH_LABELS = [['figma', 'Figma', 'Editable layers (Cmd+V paste)'], ['shot', 'Screenshot', 'Full-size screenshots'], ['ds', 'DS', 'Design system guide, as one frame (adds no styles or variables to the file)']];
-    function cleanChoice(o, base) { var r = {}; ['figma', 'shot', 'ds'].forEach(function (k) { r[k] = o && typeof o[k] === 'boolean' ? o[k] : base[k]; }); return r; }
+    var CH_LABELS = [['figma', 'Figma', 'Editable layers (Cmd+V paste)'], ['shot', 'Screenshot', 'Full-size screenshots'], ['ds', 'DS', 'Design system guide, as one frame (adds no styles or variables to the file)'], ['fonts', 'Fonts', 'Before pasting, install the page\'s own fonts that this computer does not have, so the layers use the real fonts']];
+    function cleanChoice(o, base) { var r = {}; ['figma', 'shot', 'ds', 'fonts'].forEach(function (k) { r[k] = o && typeof o[k] === 'boolean' ? o[k] : base[k]; }); return r; }
     function applyPrefs(v) {
       if (!v || typeof v !== 'object') return;
-      choices.uni = cleanChoice(v.uni, { figma: true, shot: true, ds: true });
+      choices.uni = cleanChoice(v.uni, { figma: true, shot: true, ds: true, fonts: true });
       choices.sites = {};
       if (v.sites && typeof v.sites === 'object') Object.keys(v.sites).forEach(function (h) { choices.sites[h] = cleanChoice(v.sites[h], choices.uni); });
       choices.pin = typeof v.pin === 'boolean' ? v.pin : true;
@@ -4080,7 +4080,13 @@ function renderReport(root) {
         for (var n = 0; n < arr.length; n++) if (!brokenSize(arr[n], pl)) pages.push(await fixPage(caps[i], pl, arr[n], n));
       }
       if (!pages.length) return '';
-      var r = await askLayers('FIGAPTURE_LAYERS_FIX', { id: secId, pages: pages, options: { pin: choices.pin !== false } }, 300000);
+      var fontAlias = {};
+      caps.forEach(function (c) { (c.fonts || []).forEach(function (f) {
+        if (!f.internalFamily || f.internalFamily === f.family) return;
+        var k = String(f.family).toLowerCase(), a = fontAlias[k] || (fontAlias[k] = { family: f.internalFamily, styles: {} });
+        if (f.internalStyle) a.styles[f.style] = f.internalStyle;
+      }); });
+      var r = await askLayers('FIGAPTURE_LAYERS_FIX', { id: secId, pages: pages, options: { pin: choices.pin !== false, fontAlias: fontAlias } }, 300000);
       if (!r || !r.ok) return 'Gradient/box fix skipped: ' + ((r && r.error) || 'no answer');
       var g = 0, gm = 0, vd = 0, cn = 0, matched = 0, boxesN = 0, moved = 0, mb = 0, ma = 0, alF = 0, alP = 0, notes = [];
       (r.results || []).forEach(function (x) {
@@ -4100,6 +4106,54 @@ function renderReport(root) {
       return (parts.length ? 'Fixes: ' + parts.join('; ') + '.' : '') + (notes.length ? ' Notes: ' + notes.join('; ') + '.' : '');
     }
 
+    // ---- fonts: which of the captured pages' fonts Figma cannot use yet; the local server installs them.
+    var fontReq = 0, fontWait = {};
+    function figmaFamilies() {
+      return new Promise(function (res) {
+        var id = ++fontReq; fontWait[id] = res;
+        parent.postMessage({ pluginMessage: { type: 'FIGAPTURE_FONTS_LIST', req: id } }, '*');
+        setTimeout(function () { if (fontWait[id]) { delete fontWait[id]; res(null); } }, 15000);
+      });
+    }
+    async function installMissingFonts(caps) {
+      setStatus('Checking fonts…', 4);
+      var have = await figmaFamilies();
+      if (!have) return 'Fonts: could not read the fonts Figma has.';
+      var has = {}; have.forEach(function (f) { has[f] = 1; });
+      var known = function (f) { return has[String(f.internalFamily || '').toLowerCase()] || has[String(f.family || '').toLowerCase()]; };
+      var missing = {}, installed = [], already = [], failed = [], noRoute = false;
+      for (var i = 0; i < caps.length; i++) {
+        var c = caps[i], fams = {};
+        c.fonts.forEach(function (f) { if (!known(f)) { fams[f.family] = 1; missing[f.internalFamily || f.family] = 1; } });
+        var list = Object.keys(fams);
+        if (!list.length) continue;
+        setStatus('Installing fonts: ' + list.join(', ') + '…', 5);
+        try {
+          var r = await fetch('http://localhost:' + c.port + '/fiGapture/fonts/install', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ id: c.id, families: list }) });
+          var j = await r.json().catch(function () { return {}; });
+          if (!r.ok) { if (r.status === 404 && j.error === 'not found') noRoute = true; else failed.push(j.error || ('HTTP ' + r.status)); continue; }
+          installed = installed.concat(j.installed || []); already = already.concat(j.existed || []); failed = failed.concat(j.failed || []);
+        } catch (e) { failed.push(String(e && e.message || e)); }
+      }
+      var names = Object.keys(missing);
+      if (!names.length) return '';
+      if (noRoute) return 'Fonts not installed (' + names.join(', ') + '): quit and reopen Claude once so the Figma Console server can install fonts.';
+      // The Figma app lists fonts installed while it runs only after a reload (tested 2026-12-06), so wait briefly;
+      // texts pasted meanwhile get a stand-in and switch to the real font when the plugin next opens (fgFontsRestore).
+      var left = names.slice();
+      for (var t = 0; t < 2 && left.length; t++) {
+        setStatus('Waiting for Figma to load the new fonts: ' + left.join(', ') + '…', 6);
+        await new Promise(function (r2) { setTimeout(r2, 1500); });
+        var now = await figmaFamilies(); if (!now) break;
+        var h2s = {}; now.forEach(function (f) { h2s[f] = 1; });
+        left = left.filter(function (n) { return !h2s[n.toLowerCase()]; });
+      }
+      var msg = 'Fonts: ' + (installed.length ? 'installed ' + installed.length + ' file(s) (' + names.filter(function (n) { return left.indexOf(n) < 0; }).join(', ') + ')' : 'nothing new installed');
+      if (left.length) msg += '; ' + left.join(', ') + ' will appear after Figma is next opened, and the texts switch to them by themselves';
+      if (failed.length) msg += '; failed: ' + failed.slice(0, 3).join(', ');
+      return msg + '.';
+    }
+
     async function paste(sel, ev) {
       if (!sel.length) { setStatus('Tick at least one page first.'); return; }
       if (busy) return;
@@ -4117,6 +4171,11 @@ function renderReport(root) {
         var dataCaps = sel.filter(function (c) { return chOf(c).figma || chOf(c).shot; });
         if (dataCaps.length) { setStatus('Loading captures…', 6); await Promise.all(dataCaps.map(load)); }
         setPct(12);
+        // 1) The page's own fonts this computer lacks: installed first, so the layers are pasted with them.
+        var fontNote = '';
+        var fontCaps = sel.filter(function (c) { return chOf(c).fonts && (chOf(c).figma || chOf(c).ds) && c.fonts && c.fonts.length; });
+        if (fontCaps.length) { try { fontNote = await installMissingFonts(fontCaps); } catch (e) { fontNote = 'Fonts: ' + String(e && e.message || e) + '.'; } }
+        else if (sel.some(function (c) { return chOf(c).fonts && c.fonts === undefined; })) fontNote = 'Fonts not checked: quit and reopen Claude once so the Figma Console server can install fonts.';
         var h2 = layerCaps.length ? await layerPortions(layerCaps) : null; hasLayers = !!h2;
         // 2) Paste the editable layers FIRST, automatically (only when "Figma" is ticked).
         var layerSectionId = null;
@@ -4137,6 +4196,7 @@ function renderReport(root) {
           // Never leave a half result that needs work by hand: without the layers nothing is built.
           if (!fsAuto.auto) { busy = false; fsPct = null; fsStatus = 'Nothing was pasted.'; rerender(); return; }
         }
+        if (fontNote) fsFixNote = fontNote + (fsFixNote ? ' ' + fsFixNote : '');
         // 3) Then screenshots, then the design system -> built natively by the plugin.
         setStatus(fsAuto.auto ? 'Layers pasted ✓ — preparing screenshots…' : 'Preparing…', 62);
         var sliceTotal = 0, sliceDone = 0;
@@ -4174,6 +4234,7 @@ function renderReport(root) {
       var m = ev.data && ev.data.pluginMessage;
       if (m && m.type === 'FIGAPTURE_BUILD_PROGRESS') { if (busy) setStatus(m.label || 'Building in Figma…', 75 + 24 * (m.done || 0) / Math.max(1, m.total || 1)); return; }
       if (m && m.type === 'FIGAPTURE_FIX_PROGRESS') { if (busy) setStatus('Fixing gradients, positions and auto layout… page ' + m.done + '/' + m.total); return; }
+      if (m && m.type === 'FIGAPTURE_FONTS') { var fw = fontWait[m.req]; if (fw) { delete fontWait[m.req]; fw(m.families || []); } return; }
       if (m && m.type === 'FIGAPTURE_PREFS') { if (!prefsTouched && m.value) { applyPrefs(m.value); rerender(); } return; }
       if (!m || m.type !== 'FIGAPTURE_BUILD_RESULT') return;
       busy = false;

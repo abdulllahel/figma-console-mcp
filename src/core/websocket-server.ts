@@ -326,7 +326,46 @@ export class FigmaWebSocketServer extends EventEmitter {
       sliceCount: Array.isArray(c.slices) ? c.slices.length : 0,
       hasLayers: !!c.figmaJson, hasDesign: !!c.design,
       pageWidth: c.pageWidth, pageHeight: c.pageHeight, dpr: c.dpr, bytes: c._bytes,
+      fonts: Array.isArray(c.fonts) ? c.fonts.map((f: any) => ({ family: f.family, style: f.style, internalFamily: f.internalFamily, internalStyle: f.internalStyle })) : [],
     };
+  }
+
+  /** Where fonts are installed for the current user (no admin rights needed). */
+  private static fontDir(): string {
+    if (process.platform === 'darwin') return join(homedir(), 'Library', 'Fonts');
+    if (process.platform === 'win32') return join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Microsoft', 'Windows', 'Fonts');
+    return join(homedir(), '.local', 'share', 'fonts');
+  }
+
+  /**
+   * Install the fonts a capture brought along (the page's own files, converted to TTF/OTF by the extension)
+   * for the families asked. Only real font files, plain file names, never over an existing file.
+   */
+  private installCaptureFonts(c: any, families: string[]): { installed: string[]; existed: string[]; failed: string[]; dir: string } {
+    const dir = FigmaWebSocketServer.fontDir(), out = { installed: [] as string[], existed: [] as string[], failed: [] as string[], dir };
+    const want = new Set((families || []).map(f => String(f).toLowerCase()));
+    mkdirSync(dir, { recursive: true });
+    for (const f of (Array.isArray(c.fonts) ? c.fonts : [])) {
+      const fam = String(f.family || '').toLowerCase(), inner = String(f.internalFamily || '').toLowerCase();
+      if (want.size && !want.has(fam) && !want.has(inner)) continue;
+      const name = String(f.file || '').replace(/[^A-Za-z0-9._-]/g, '');
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(ttf|otf)$/i.test(name)) { out.failed.push(String(f.file)); continue; }
+      let bytes: Buffer;
+      try { bytes = Buffer.from(String(f.b64 || ''), 'base64'); } catch { out.failed.push(name); continue; }
+      const tag = bytes.length >= 4 ? bytes.readUInt32BE(0) : 0;
+      if (bytes.length < 1024 || bytes.length > 40 * 1024 * 1024 || !(tag === 0x00010000 || tag === 0x4f54544f || tag === 0x74727565)) { out.failed.push(name); continue; }
+      const target = join(dir, 'fiGapture-' + name);
+      if (existsSync(target)) { out.existed.push(name); continue; }
+      try {
+        writeFileSync(target, bytes);
+        if (process.platform === 'win32') {
+          const label = `${f.internalFamily || f.family} ${f.internalStyle || f.style} (${/\.otf$/i.test(name) ? 'OpenType' : 'TrueType'})`;
+          execFile('reg', ['add', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts', '/v', label, '/t', 'REG_SZ', '/d', target, '/f'], () => {});
+        }
+        out.installed.push(name);
+      } catch { out.failed.push(name); }
+    }
+    return out;
   }
 
   /** Returns true when the request belonged to the fiGapture relay and was handled. */
@@ -345,6 +384,18 @@ export class FigmaWebSocketServer extends EventEmitter {
       if (!c) { json(404, { error: 'unknown capture' }); return true; }
       if (url.indexOf('part=design') !== -1) { json(200, { id: c.id, url: c.url, title: c.title, design: c.design || null }); return true; }
       json(200, c);
+      return true;
+    }
+    if (req.method === 'POST' && path === '/fiGapture/fonts/install') {
+      // Only the Figma plugin (its window has no web origin) or a local tool may install fonts, never a web page.
+      const origin = String(req.headers.origin || '');
+      if (/^https?:/i.test(origin)) { json(403, { error: 'not allowed from a web page' }); return true; }
+      this.readBody(req, 1024 * 1024).then(buf => {
+        const b = JSON.parse(buf.toString('utf8') || '{}');
+        const c = this.fiGaptureCaptures.get(String(b.id || ''));
+        if (!c) { json(404, { error: 'unknown capture' }); return; }
+        json(200, { ok: true, ...this.installCaptureFonts(c, Array.isArray(b.families) ? b.families : []) });
+      }).catch(err => json(500, { error: String(err && err.message || err) }));
       return true;
     }
     if (m && req.method === 'DELETE') {
